@@ -111,6 +111,15 @@ impl Nsm {
         collect_random(len, |request| self.transact(request))
     }
 
+    /// Reads the Nitro hypervisor's NTP-synchronized UTC timestamp in milliseconds from a fresh
+    /// NSM attestation document.
+    pub fn timestamp_ms(&self) -> Result<u64, NsmError> {
+        let request = encode_bare_attestation_request()?;
+        let response = self.transact(&request)?;
+        let document = decode_attestation_response(&response)?;
+        extract_attestation_timestamp_ms(&document)
+    }
+
     fn transact(&self, request: &[u8]) -> Result<Vec<u8>, NsmError> {
         if request.len() > NSM_REQUEST_MAX_SIZE {
             return Err(NsmError::InvalidRequest(format!(
@@ -198,6 +207,84 @@ fn encode_attestation_request(
         ]),
     )]);
     encode_value(&value)
+}
+
+fn encode_bare_attestation_request() -> Result<Vec<u8>, NsmError> {
+    let value = Value::Map(vec![(
+        Value::Text("Attestation".to_owned()),
+        Value::Map(vec![
+            (Value::Text("user_data".to_owned()), Value::Null),
+            (Value::Text("nonce".to_owned()), Value::Null),
+            (Value::Text("public_key".to_owned()), Value::Null),
+        ]),
+    )]);
+    encode_value(&value)
+}
+
+/// Extracts the hypervisor's UTC millisecond timestamp from a Nitro NSM COSE_Sign1 attestation
+/// document (tagged with CBOR tag 18 or untagged).
+pub fn extract_attestation_timestamp_ms(document: &[u8]) -> Result<u64, NsmError> {
+    let outer = match decode_value(document)? {
+        Value::Tag(18, inner) => *inner,
+        value => value,
+    };
+    let Value::Array(items) = outer else {
+        return Err(NsmError::MalformedResponse(
+            "COSE_Sign1 attestation must be a CBOR array".to_owned(),
+        ));
+    };
+    if items.len() != 4 {
+        return Err(NsmError::MalformedResponse(format!(
+            "COSE_Sign1 attestation must have 4 elements, got {}",
+            items.len()
+        )));
+    }
+    let payload_bytes = as_bytes(&items[2]).ok_or_else(|| {
+        NsmError::MalformedResponse("COSE_Sign1 payload must be a byte string".to_owned())
+    })?;
+    let payload_value = decode_value(&payload_bytes)?;
+    let entries = as_map(&payload_value)?;
+    let timestamp = map_get(entries, "timestamp")
+        .and_then(|value| match value {
+            Value::Integer(int) => u64::try_from(*int).ok(),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            NsmError::MalformedResponse("attestation payload missing u64 timestamp".to_owned())
+        })?;
+    if timestamp == 0 {
+        return Err(NsmError::MalformedResponse(
+            "attestation timestamp must be non-zero".to_owned(),
+        ));
+    }
+    Ok(timestamp)
+}
+
+/// Sets the enclave kernel's `CLOCK_REALTIME` to `nsm_ms` when it has drifted by at least
+/// `threshold_ms`. Returns `Ok(Some(drift_ms))` (`nsm_ms - system_ms`) when adjusted, or
+/// `Ok(None)` when already within `threshold_ms`.
+pub fn sync_system_clock(nsm_ms: u64, threshold_ms: u64) -> io::Result<Option<i64>> {
+    let sys_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_millis());
+    let drift_i128 = i128::from(nsm_ms) - i128::try_from(sys_ms).unwrap_or(i128::MAX);
+    if drift_i128.unsigned_abs() < u128::from(threshold_ms) {
+        return Ok(None);
+    }
+    let drift_ms = i64::try_from(drift_i128).unwrap_or(if drift_i128 < 0 { i64::MIN } else { i64::MAX });
+    let secs = i64::try_from(nsm_ms / 1_000)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "timestamp exceeds time_t"))?;
+    let nsecs = i64::try_from((nsm_ms % 1_000) * 1_000_000).expect("sub-second nanoseconds fit i64");
+    let ts = libc::timespec {
+        tv_sec: secs as libc::time_t,
+        tv_nsec: nsecs as libc::c_long,
+    };
+    // SAFETY: `ts` is a valid initialized `libc::timespec` passed to `clock_settime`.
+    let rc = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(drift_ms))
 }
 
 fn encode_get_random_request() -> Result<Vec<u8>, NsmError> {
@@ -466,5 +553,55 @@ mod tests {
     fn ioctl_on_non_nsm_device_is_io_error() {
         let nsm = Nsm::open_path("/dev/null").unwrap();
         assert!(matches!(nsm.random(32).unwrap_err(), NsmError::Io(_)));
+    }
+
+    #[test]
+    fn extracts_timestamp_from_cose_sign1_attestation() {
+        let ts = 1_796_635_874_725u64;
+        let payload = encode_response(Value::Map(vec![
+            (
+                Value::Text("module_id".to_owned()),
+                Value::Text("i-020-enc".to_owned()),
+            ),
+            (
+                Value::Text("timestamp".to_owned()),
+                Value::Integer(ts.into()),
+            ),
+        ]));
+        let untagged = encode_response(Value::Array(vec![
+            Value::Bytes(vec![0xa1]),
+            Value::Map(vec![]),
+            Value::Bytes(payload.clone()),
+            Value::Bytes(vec![0x00; 96]),
+        ]));
+        assert_eq!(extract_attestation_timestamp_ms(&untagged).unwrap(), ts);
+
+        let tagged = encode_response(Value::Tag(
+            18,
+            Box::new(Value::Array(vec![
+                Value::Bytes(vec![0xa1]),
+                Value::Map(vec![]),
+                Value::Bytes(payload),
+                Value::Bytes(vec![0x00; 96]),
+            ])),
+        ));
+        assert_eq!(extract_attestation_timestamp_ms(&tagged).unwrap(), ts);
+
+        assert!(matches!(
+            extract_attestation_timestamp_ms(b"not-cbor"),
+            Err(NsmError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn sync_system_clock_skips_when_within_threshold() {
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert_eq!(sync_system_clock(now_ms, 5_000).unwrap(), None);
     }
 }

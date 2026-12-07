@@ -36,6 +36,10 @@ impl Attestor for NsmAttestor {
     fn random(&self, len: usize) -> Result<Vec<u8>, AttestationError> {
         Ok(self.nsm.random(len)?)
     }
+
+    fn timestamp_ms(&self) -> Result<Option<u64>, AttestationError> {
+        Ok(Some(self.nsm.timestamp_ms()?))
+    }
 }
 
 impl From<NsmError> for AttestationError {

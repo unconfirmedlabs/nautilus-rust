@@ -104,6 +104,16 @@ impl Timestamp {
         now_ms().map(Self)
     }
 
+    /// Clamps a hypervisor-calibrated UTC millisecond reading against the process-wide monotonic
+    /// floor.
+    pub(crate) fn from_calibrated_ms(timestamp_ms: u64) -> Self {
+        Self(
+            LAST_NOW_MS
+                .fetch_max(timestamp_ms, Ordering::Relaxed)
+                .max(timestamp_ms),
+        )
+    }
+
     /// A fixed time, for vectors and tests.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn from_ms(timestamp_ms: u64) -> Self {

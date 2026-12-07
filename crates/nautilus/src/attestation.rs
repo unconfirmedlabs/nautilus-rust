@@ -73,6 +73,13 @@ pub trait Attestor: Send + Sync + 'static {
 
     /// Returns hardware or provider randomness.
     fn random(&self, len: usize) -> Result<Vec<u8>, AttestationError>;
+
+    /// Returns the hypervisor's NTP-synchronized UTC timestamp in milliseconds, if the attestor
+    /// exposes a trusted hardware clock (such as AWS Nitro NSM). Returns `Ok(None)` when the
+    /// attestor does not provide time (e.g. local/test mocks).
+    fn timestamp_ms(&self) -> Result<Option<u64>, AttestationError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
